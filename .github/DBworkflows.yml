@@ -1,0 +1,71 @@
+name: Run SQL Server Scripts (Staging/Prod)
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Target environment"
+        required: true
+        type: choice
+        options: [staging, production]
+      scripts_path:
+        description: "Folder containing .sql scripts"
+        required: false
+        default: "db/scripts"
+
+permissions:
+  contents: read
+
+jobs:
+  run-sql:
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install sqlcmd
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y curl apt-transport-https gnupg
+          curl https://packages.microsoft.com/keys/microsoft.asc | sudo apt-key add -
+          curl https://packages.microsoft.com/config/ubuntu/22.04/prod.list | sudo tee /etc/apt/sources.list.d/mssql-release.list
+          sudo apt-get update
+          sudo ACCEPT_EULA=Y apt-get install -y mssql-tools18 unixodbc-dev
+          echo "/opt/mssql-tools18/bin" >> $GITHUB_PATH
+
+      - name: Run scripts (sorted)
+        env:
+          SCRIPTS_PATH: ${{ inputs.scripts_path }}
+          SQLSERVER_HOST: ${{ secrets.SQLSERVER_HOST }}
+          SQLSERVER_PORT: ${{ secrets.SQLSERVER_PORT || '1433' }}
+          SQLSERVER_DB: ${{ secrets.SQLSERVER_DB }}
+          SQLSERVER_USER: ${{ secrets.SQLSERVER_USER }}
+          SQLSERVER_PASSWORD: ${{ secrets.SQLSERVER_PASSWORD }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "${SQLSERVER_HOST:-}" ] || [ -z "${SQLSERVER_DB:-}" ] || [ -z "${SQLSERVER_USER:-}" ] || [ -z "${SQLSERVER_PASSWORD:-}" ]; then
+            echo "Missing required environment secrets." >&2
+            exit 1
+          fi
+
+          if [ ! -d "$SCRIPTS_PATH" ]; then
+            echo "Scripts folder not found: $SCRIPTS_PATH" >&2
+            exit 1
+          fi
+
+          mapfile -t files < <(find "$SCRIPTS_PATH" -maxdepth 1 -type f -name "*.sql" | sort)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "No .sql files found in $SCRIPTS_PATH"
+            exit 0
+          fi
+
+          echo "Connectivity check..."
+          sqlcmd -C -S "${SQLSERVER_HOST},${SQLSERVER_PORT}" -d "${SQLSERVER_DB}" -U "${SQLSERVER_USER}" -P "${SQLSERVER_PASSWORD}" -Q "SELECT 1" >/dev/null
+
+          for f in "${files[@]}"; do
+            echo "==> Running $f"
+            sqlcmd -C -b -S "${SQLSERVER_HOST},${SQLSERVER_PORT}" -d "${SQLSERVER_DB}" -U "${SQLSERVER_USER}" -P "${SQLSERVER_PASSWORD}" -i "$f"
+          done
